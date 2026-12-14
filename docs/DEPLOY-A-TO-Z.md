@@ -14,7 +14,8 @@
 4. [Bước 4: Cấu hình Cloudflare Tunnel](#bước-4-cấu-hình-cloudflare-tunnel)
 5. [Bước 5: Kiểm tra & Reindex dữ liệu tìm kiếm lần đầu](#bước-5-kiểm-tra--reindex-dữ-liệu-tìm-kiếm-lần-đầu)
 6. [Bước 6: Vận hành & CI/CD hằng ngày](#bước-6-vận-hành--cicd-hằng-ngày)
-7. [Bước 7: Xử lý sự cố thường gặp](#bước-7-xử-ly-sự-cố-thường-gặp)
+7. [Bước 7: Thêm / sửa biến môi trường (`.env`) sau này](#bước-7-thêm--sửa-biến-môi-trường-env-sau-này)
+8. [Bước 8: Xử lý sự cố thường gặp](#bước-8-xử-lý-sự-cố-thường-gặp)
 
 ---
 
@@ -146,18 +147,20 @@ Script sẽ kiểm tra `.env` hợp lệ, kéo đủ 6 image từ GHCR/Docker Hu
 
 ## Bước 4: Cấu hình Cloudflare Tunnel
 
-1. Vào [Cloudflare Zero Trust](https://one.dash.cloudflare.com/) → **Networks → Tunnels**:
-   - Xóa tunnel cũ (nếu còn tunnel của VPS cũ đã offline) và bấm **Create a tunnel** → chọn **Cloudflared** → đặt tên (vd `vibe-mart-utc2-vps`).
+1. Vào [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Networking → Tunnels** (hoặc **Zero Trust → Networks → Tunnels**):
+   - Xóa tunnel cũ (nếu còn tunnel của VPS cũ đã offline) và bấm **Create a tunnel** → chọn **Cloudflared** → đặt tên (vd `b2c-utc2` hoặc `vibe-mart-utc2-vps`).
    - Copy **Tunnel Token** trong lệnh `cloudflared service install <TOKEN>`.
 2. Vào **Cloudflare Dashboard → DNS → Records** của `canluaz.io.vn`:
-   - Nếu vẫn còn bản ghi cũ cho `vibe-mart-utc2` (trỏ IP hoặc tunnel cũ), xóa bản ghi đó đi trước.
-3. Quay lại cấu hình Tunnel vừa tạo → tab **Public Hostname → Add a public hostname**:
+   - Nếu vẫn còn bản ghi cũ cho `vibe-mart-utc2` (trỏ IP hoặc tunnel cũ), xóa bản ghi đó đi trước. *(Không cần tạo tay lại — bước thêm route bên dưới sẽ tự tạo bản ghi CNAME mới.)*
+3. Quay lại màn hình chi tiết Tunnel vừa tạo (đảm bảo đã cài `cloudflared` ở bước 4.7 và trạng thái báo **Healthy**):
+   - Bấm **`+ Add route`** (hoặc sang tab **`Routes`**) → chọn **Published application** (tên mới của *Public Hostname*):
    - **Subdomain**: `vibe-mart-utc2`
    - **Domain**: `canluaz.io.vn`
-   - **Service Type**: `HTTP`
-   - **URL**: `127.0.0.1:80`
-   - Lưu lại.
-4. Vào **SSL/TLS → Overview** của `canluaz.io.vn`: chọn **Flexible**.
+   - **Path (optional)**: để trống
+   - **Service URL**: **`http://127.0.0.1:80`** *(bắt buộc dùng `http://` và cổng `80` vì kết nối nội bộ từ `cloudflared` tới Nginx trên cùng VPS không có TLS)*
+   - Bấm **Add route**.
+4. Vào **SSL/TLS → Overview** của `canluaz.io.vn`:
+   - Nếu domain `canluaz.io.vn` đang để **`Full`**, **giữ nguyên `Full`** (Cloudflare Tunnel vẫn hoạt động bình thường với `Full` mà không làm ảnh hưởng các subdomain khác dùng chung `canluaz.io.vn`). Chỉ đổi sang **Flexible** (qua nút **`Configure`** ở góc trên bên phải) hoặc tạo rule riêng cho `vibe-mart-utc2.canluaz.io.vn` nếu gặp lỗi redirect/SSL.
 5. Vào **Network**: bật **WebSockets** sang **ON**.
 6. Vào **SSL/TLS → Edge Certificates → Minimum TLS Version**: chọn **TLS 1.2**.
 7. Trên VPS Ubuntu 24, cài `cloudflared` và chạy dưới dạng systemd service:
@@ -219,7 +222,38 @@ curl -X POST http://localhost:8080/api/v1/admin/products/image-search/reindex \
 
 ---
 
-## Bước 7: Xử lý sự cố thường gặp
+## Bước 7: Thêm / sửa biến môi trường (`.env`) sau này
+
+Tùy biến dùng cho **Backend** hay **Frontend** mà thao tác khác nhau:
+
+### 7.1. Biến cho Backend (Spring Boot — đọc runtime)
+Service `backend` nạp toàn bộ `/opt/flash-sale/deploy-b2c-utc2/.env`, nên **không cần build lại image**:
+
+1. Sửa trực tiếp file `.env` trên VPS:
+   ```bash
+   vi /opt/flash-sale/deploy-b2c-utc2/.env
+   ```
+2. **Recreate** container (bắt buộc dùng `--force-recreate`, vì `docker compose restart` không nạp lại `.env` mới):
+   ```bash
+   cd /opt/flash-sale/deploy-b2c-utc2
+   docker compose up -d --force-recreate backend
+   ```
+3. *(Tùy chọn)* Thêm tên biến mẫu (không ghi secret thật) vào `.env.example` trong `deploy-b2c-utc2` và push lên `main`.
+
+> Lưu ý: 4 biến `REDIS_HOST`, `REDIS_PORT`, `OPENSEARCH_HOST`, `IMAGE_EMBEDDING_URL` đang được cố định trong `docker-compose.yml`. Riêng `REDIS_PASSWORD` phải sửa giống nhau ở cả `.env` lẫn `redis.env` rồi chạy `docker compose up -d --force-recreate redis backend`.
+
+### 7.2. Biến cho Frontend (`NEXT_PUBLIC_*` — đọc lúc build / build-time)
+Sửa `.env` trên VPS **không có tác dụng** với `NEXT_PUBLIC_*` vì Next.js nhúng cứng vào bundle JS lúc build image:
+
+1. Thêm `ARG TEN_BIEN=` và `ENV TEN_BIEN=$TEN_BIEN` vào `docker/frontend.Dockerfile`.
+2. Thêm `TEN_BIEN=...` vào mục `build-args:` của step **Build & push Frontend image** trong `.github/workflows/deploy-dev.yml` (và cập nhật `.env.example` để đồng bộ).
+3. Push lên nhánh `main` của `deploy-b2c-utc2` → GitHub Actions tự rebuild image Frontend, đẩy lên GHCR và cập nhật VPS.
+
+*(Không đặt secret vào `NEXT_PUBLIC_*` vì mọi trình duyệt đều đọc được. Nếu cần biến server-side Next.js không có prefix `NEXT_PUBLIC_`, khai báo `env_file` hoặc `environment` cho service `frontend` trong `docker-compose.yml` rồi `--force-recreate frontend`.)*
+
+---
+
+## Bước 8: Xử lý sự cố thường gặp
 
 | Triệu chứng | Nguyên nhân phổ biến | Cách xử lý |
 |---|---|---|
@@ -227,8 +261,8 @@ curl -X POST http://localhost:8080/api/v1/admin/products/image-search/reindex \
 | `opensearch` exit 1 ngay lần boot đầu | `OPENSEARCH_INITIAL_ADMIN_PASSWORD` quá yếu | Đặt mật khẩu mạnh hơn (hoa + thường + số + ký tự đặc biệt), chạy `docker compose down -v && ./scripts/deploy.sh` |
 | Đã sửa `OPENSEARCH_INITIAL_ADMIN_PASSWORD` trong `.env` nhưng backend báo 401 | OpenSearch chỉ đọc mật khẩu ở lần khởi tạo volume đầu tiên | Chạy `docker compose down -v && ./scripts/deploy.sh` (lưu ý xóa volume `opensearch-data` và cần reindex lại) |
 | Tìm kiếm toàn văn không bỏ dấu / sai xếp hạng | Lỗi TLS truststore hoặc chưa reindex | Chạy `./scripts/export-opensearch-ca.sh && ./scripts/build-truststore.sh && docker compose up -d --force-recreate backend`, rồi gọi API reindex |
-| Cloudflare báo `502 Bad Gateway` hoặc `521` | `nginx` chưa chạy hoặc Public Hostname trỏ sai URL | Kiểm tra `curl http://127.0.0.1/` trên VPS và đảm bảo Tunnel trỏ `HTTP` → `127.0.0.1:80` |
-| `ERR_TOO_MANY_REDIRECTS` | Cloudflare SSL/TLS đặt `Full` thay vì `Flexible` | Vào Cloudflare → SSL/TLS → chọn **Flexible** |
+| Cloudflare báo `502 Bad Gateway` hoặc `521` | `nginx` chưa chạy hoặc Service URL sai (`https://` hoặc sai port) | Kiểm tra `curl http://127.0.0.1/` trên VPS và đảm bảo Tunnel route trỏ **`http://127.0.0.1:80`** |
+| `ERR_TOO_MANY_REDIRECTS` | Cấu hình SSL/TLS xung đột redirect HTTP↔HTTPS | Vào Cloudflare → SSL/TLS → bấm **Configure** chọn **Flexible** (hoặc tạo rule riêng cho `vibe-mart-utc2.canluaz.io.vn`) |
 | WebSocket `/ws` không kết nối được | Cloudflare chưa bật WebSockets | Vào Cloudflare → Network → bật **WebSockets ON** |
 | Google login báo lỗi redirect URI / 401 | Thiếu URI trên Google Console hoặc sai `.env` | Kiểm tra Authorized redirect URIs có `https://vibe-mart-utc2.canluaz.io.vn/auth/google/callback` |
 | Upload ảnh báo `CLOUDINARY_FAILED` | Thiếu biến `CLOUDINARY_*` trong `.env` | Điền đủ 3 biến Cloudinary rồi chạy `docker compose up -d --force-recreate backend` |

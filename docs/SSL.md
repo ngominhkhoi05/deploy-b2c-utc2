@@ -25,17 +25,17 @@
 
 ## 2. Tạo Tunnel trên Cloudflare Dashboard
 
-1. Đăng nhập [Cloudflare Zero Trust](https://one.dash.cloudflare.com/) → **Networks** → **Tunnels** → **Create a tunnel**.
-2. Chọn **Cloudflared** → đặt tên tunnel (ví dụ `vibe-mart-utc2-vps`) → **Save tunnel**.
+1. Đăng nhập [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Networking → Tunnels** (hoặc **Zero Trust → Networks → Tunnels**) → **Create a tunnel**.
+2. Chọn **Cloudflared** → đặt tên tunnel (ví dụ `b2c-utc2`) → **Save tunnel**.
 3. Copy **Tunnel Token** trong lệnh `cloudflared service install <TOKEN>` (giữ bí mật, không commit lên Git).
-4. Thêm **Public Hostname**:
+4. Trên màn hình chi tiết Tunnel, bấm **`+ Add route`** (hoặc tab **`Routes`**) → chọn **Published application**:
    - **Subdomain**: `vibe-mart-utc2`
    - **Domain**: `canluaz.io.vn`
-   - **Type**: `HTTP`
-   - **URL**: `127.0.0.1:80` (lưu ý: `cloudflared` chạy trên host Ubuntu nên trỏ `127.0.0.1:80`, không dùng `nginx:80`).
-5. Lưu Public Hostname.
+   - **Path (optional)**: để trống
+   - **Service URL**: `http://127.0.0.1:80` *(bắt buộc dùng `http://`, không dùng `https://` vì `cloudflared` chạy trên host Ubuntu nối tới Nginx nội bộ không có TLS)*
+5. Bấm **Add route**.
 
-> Nếu trước đây đã có bản ghi DNS `vibe-mart-utc2` trỏ IP VPS cũ, cần xoá bản ghi cũ trước khi lưu Public Hostname (hoặc cập nhật bản ghi CNAME sang `<tunnel-id>.cfargotunnel.com` và bật **Proxied** đám mây cam).
+> Nếu trước đây đã có bản ghi DNS `vibe-mart-utc2` trỏ IP VPS cũ, cần xoá bản ghi cũ ở **DNS → Records** trước khi bấm **Add route** (Cloudflare sẽ tự tạo bản ghi CNAME mới bật **Proxied** đám mây cam).
 
 ---
 
@@ -58,7 +58,7 @@ systemctl status cloudflared
 
 ## 4. Cấu hình SSL/TLS & Network trong Cloudflare Dashboard
 
-1. **SSL/TLS → Overview**: chọn **Flexible** (vì Nginx sau tunnel dùng HTTP nội bộ cổng `127.0.0.1:80`; không chọn Full / Full Strict khi Nginx chưa cấu hình TLS).
+1. **SSL/TLS → Overview**: nếu `canluaz.io.vn` đang để **`Full`**, có thể **giữ nguyên `Full`** (Cloudflare Tunnel hoạt động tốt với `Full` mà không ảnh hưởng subdomain khác dùng chung domain). Chỉ đổi sang **Flexible** (qua nút **`Configure`** ở góc trên bên phải) hoặc tạo rule riêng cho `vibe-mart-utc2.canluaz.io.vn` nếu gặp lỗi redirect.
 2. **Network → WebSockets**: bật **ON** (bắt buộc cho `/ws` STOMP + SockJS).
 3. **SSL/TLS → Edge Certificates → Minimum TLS Version**: `TLS 1.2`.
 

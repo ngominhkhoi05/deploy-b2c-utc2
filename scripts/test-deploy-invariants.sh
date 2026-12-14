@@ -3,15 +3,7 @@
 # Flash Sale B2C - Invariant tests for deploy scripts
 # =====================================================================
 # Run: ./scripts/test-deploy-invariants.sh
-#
-# No Docker required, no network required - only reads files in this repo.
-# Purpose: catch "deploy finished but search is broken" regressions BEFORE
-# merging into main.
-#
-# WHY this file is ASCII-only:
-#   The Write tool on this machine emits UTF-16LE without BOM. Vietnamese
-#   diacritics would be mangled and the shebang would break. Keeping this
-#   script pure ASCII avoids the whole encoding class of bugs.
+# No Docker or network required - static verification of deploy files.
 # =====================================================================
 
 set -uo pipefail
@@ -21,6 +13,7 @@ DEPLOY_DIR="$(dirname "$SCRIPT_DIR")"
 
 COMPOSE_FILE="$DEPLOY_DIR/docker-compose.yml"
 DEPLOY_SH="$DEPLOY_DIR/scripts/deploy.sh"
+BOOTSTRAP_SH="$DEPLOY_DIR/scripts/bootstrap.sh"
 WORKFLOW="$DEPLOY_DIR/.github/workflows/deploy-dev.yml"
 
 PASS=0
@@ -35,24 +28,15 @@ fi
 pass() { printf '  %sPASS%s %s\n' "$C_OK" "$C_OFF" "$1"; PASS=$((PASS + 1)); }
 fail() { printf '  %sFAIL%s %s\n' "$C_BAD" "$C_OFF" "$1"; FAIL=$((FAIL + 1)); }
 
-# --- Helpers ---------------------------------------------------------
-
-# Count services declared in docker-compose.yml.
-# A service name sits at indent 2 under the "services:" key.
 count_compose_services() {
     awk '
         /^services:[ \t]*$/ { in_services = 1; next }
-        # A new top-level key (no indent) ends the services block.
         in_services && /^[a-zA-Z_][a-zA-Z0-9_-]*:/ { exit }
-        # Service name: indent 2, no inline value.
         in_services && /^  [a-zA-Z_][a-zA-Z0-9_-]*:[ \t]*$/ { count++ }
         END { print count + 0 }
     ' "$COMPOSE_FILE"
 }
 
-# First line number matching a pattern, or empty.
-# Comment lines are skipped: the workflow documents the old broken command
-# inside "# ..." comments, and those must not be mistaken for real commands.
 line_of() {
     local file="$1" pattern="$2"
     grep -n -- "$pattern" "$file" \
@@ -90,7 +74,6 @@ fi
 
 # --- Test 3: workflow waits for opensearch health --------------------
 echo "[3] deploy-dev.yml: waits for opensearch health (--wait)"
-# Real (non-comment) opensearch up command.
 OS_CMD=$(grep -n -- 'docker compose up.*opensearch' "$WORKFLOW" \
     | grep -v -- '^[0-9]*:[[:space:]]*#' \
     | head -1 | sed 's/^[0-9]*://')
@@ -111,12 +94,15 @@ else
     fail "missing --wait-timeout -> CI can hang forever if OS is unhealthy"
 fi
 
-# --- Test 5: workflow builds the opensearch image --------------------
-echo "[5] deploy-dev.yml: builds opensearch image (service uses build key)"
-if grep -q -- 'docker compose build opensearch' "$WORKFLOW"; then
-    pass "has 'docker compose build opensearch'"
+# --- Test 5: workflow pushes all 4 custom images to GHCR -------------
+echo "[5] deploy-dev.yml: builds & pushes 4 custom images to GHCR"
+if grep -q 'flash-sale-b2c-backend' "$WORKFLOW" \
+    && grep -q 'flash-sale-b2c-frontend' "$WORKFLOW" \
+    && grep -q 'flash-sale-b2c-opensearch' "$WORKFLOW" \
+    && grep -q 'flash-sale-b2c-image-embedding' "$WORKFLOW"; then
+    pass "workflow covers all 4 GHCR images"
 else
-    fail "missing 'docker compose build opensearch' -> VPS has no local image"
+    fail "workflow is missing one of the 4 GHCR image targets"
 fi
 
 # --- Test 6: deploy.sh keeps depends_on (no --no-deps) ----------------
@@ -128,19 +114,21 @@ else
 fi
 
 # --- Test 7: workflow keeps --no-deps for backend/frontend -----------
-echo "[7] deploy-dev.yml: keeps --no-deps for backend/frontend"
-if grep -q -- 'docker compose up -d --no-deps backend frontend' "$WORKFLOW"; then
-    pass "backend/frontend still use --no-deps (nginx not recreated unintentionally)"
+echo "[7] deploy-dev.yml: keeps --no-deps for backend and frontend"
+if grep -q -- 'docker compose up -d --no-deps backend' "$WORKFLOW" \
+    && grep -q -- 'docker compose up -d --no-deps frontend' "$WORKFLOW"; then
+    pass "backend and frontend use --no-deps (nginx not recreated unintentionally)"
 else
-    fail "backend/frontend no longer use --no-deps -> may recreate nginx before reload"
+    fail "backend/frontend missing --no-deps in deploy-dev.yml"
 fi
 
-# --- Test 8: check-health.sh verifies OpenSearch -----------------------
-echo "[8] check-health.sh: probes OpenSearch (not just redis/backend/nginx)"
-if grep -q -- 'localhost:9200' "$DEPLOY_DIR/scripts/check-health.sh"; then
-    pass "check-health.sh probes OpenSearch on :9200"
+# --- Test 8: check-health.sh verifies OpenSearch & Image Embedding ---
+echo "[8] check-health.sh: probes OpenSearch (:9200) and Image Embedding (:8000)"
+if grep -q -- 'localhost:9200' "$DEPLOY_DIR/scripts/check-health.sh" \
+    && grep -q -- 'localhost:8000/health' "$DEPLOY_DIR/scripts/check-health.sh"; then
+    pass "check-health.sh probes OpenSearch and Image Embedding"
 else
-    fail "check-health.sh does not probe OpenSearch -> search breakage stays invisible"
+    fail "check-health.sh missing OpenSearch or Image Embedding probe"
 fi
 
 # --- Test 9: deploy.sh prints the reindex instruction -----------------
@@ -152,11 +140,6 @@ else
 fi
 
 # --- Test 10: OpenSearch image ships a cert with SAN=opensearch -------
-# The demo certificate has SAN = node-0.example.com / localhost / 127.0.0.1
-# and NEVER contains "opensearch", which is the Compose service name the
-# backend connects to. With ssl-trust-all=false the handshake fails with
-# "No subject alternative names matching opensearch found" and full-text
-# search silently falls back to PostgreSQL LIKE.
 echo "[10] OpenSearch image builds a node certificate with SAN=opensearch"
 GEN_CERTS="$DEPLOY_DIR/docker/opensearch/generate-certs.sh"
 OS_DOCKERFILE="$DEPLOY_DIR/docker/opensearch/Dockerfile"
@@ -186,9 +169,6 @@ else
 fi
 
 # --- Test 12: backend gets a truststore with the JDK default CAs ------
-# -Djavax.net.ssl.trustStore REPLACES the JVM default CA set. A truststore
-# with only the search CA breaks Supabase / Cloudinary / ZaloPay / Google
-# OAuth, so the truststore must be built from the JDK cacerts + the CA.
 echo "[12] backend truststore contains the JDK default CAs + the search CA"
 if [ ! -f "$DEPLOY_DIR/scripts/build-truststore.sh" ]; then
     fail "scripts/build-truststore.sh is missing"
@@ -201,8 +181,6 @@ else
 fi
 
 # --- Test 13: compose mounts the truststore into the backend ----------
-# Without the mount the backend has no way to trust the OpenSearch CA and
-# fails to boot with "Invalid keystore format" (or silently falls back).
 echo "[13] docker-compose.yml mounts the truststore into the backend"
 if ! grep -q 'truststore.p12' "$COMPOSE_FILE"; then
     fail "docker-compose.yml does not mount truststore.p12 into the backend"
@@ -214,10 +192,8 @@ else
     pass "backend receives truststore.p12 + the matching JVM system properties"
 fi
 
-# --- Test 14: the CA is exported from the built image -----------------
-# Keeping a copy of the CA in the repo would let it drift away from the CA
-# that actually signed the OpenSearch certificate, breaking the handshake.
-echo "[14] the CA is exported from the built image (no drift)"
+# --- Test 14: the CA is exported from the built/pulled image ----------
+echo "[14] the CA is exported from the OpenSearch image (no drift)"
 EXPORT_CA="$DEPLOY_DIR/scripts/export-opensearch-ca.sh"
 if [ ! -f "$EXPORT_CA" ]; then
     fail "scripts/export-opensearch-ca.sh is missing"
@@ -226,13 +202,10 @@ elif ! grep -q 'root-ca.pem' "$EXPORT_CA"; then
 elif ! grep -q 'docker cp' "$EXPORT_CA"; then
     fail "export-opensearch-ca.sh does not extract the CA from the image"
 else
-    pass "the CA is extracted from the built image, so it cannot drift"
+    pass "the CA is extracted from the OpenSearch image, so it cannot drift"
 fi
 
 # --- Test 15: deploy.sh gates on the TLS handshake -------------------
-# "All containers running" is NOT the same as "search works". A backend
-# that cannot complete the handshake still starts fine and silently serves
-# LIKE-based search results.
 echo "[15] deploy.sh verifies the backend -> OpenSearch TLS handshake"
 if ! grep -q 'export-opensearch-ca.sh' "$DEPLOY_SH"; then
     fail "deploy.sh does not export the OpenSearch CA"
@@ -263,9 +236,6 @@ else
 fi
 
 # --- Test 17: the OpenSearch healthcheck verifies the certificate -----
-# `curl -k` skips certificate verification, so a broken or wrong-SAN
-# certificate would still report healthy -> the backend would boot and
-# then fail the handshake.
 echo "[17] the OpenSearch healthcheck verifies the certificate (no -k)"
 OS_HEALTH=$(awk '/healthcheck:/,/networks:/' "$COMPOSE_FILE" | grep -n 'curl' | grep 'cluster/health' | head -1)
 if [ -z "$OS_HEALTH" ]; then
@@ -288,7 +258,24 @@ else
     pass "secrets/opensearch/ is ignored and untracked"
 fi
 
-# --- Summary ---------------------------------------------------------
+# --- Test 19: bootstrap.sh exists and checks env + swap + repos -------
+echo "[19] bootstrap.sh exists and configures swap, sibling repos, and env"
+if [ ! -f "$BOOTSTRAP_SH" ]; then
+    fail "scripts/bootstrap.sh is missing"
+elif ! grep -q '/swapfile' "$BOOTSTRAP_SH" || ! grep -q 'flash-sale-b2c-UTC2' "$BOOTSTRAP_SH" || ! grep -q 'flash-sale-b2c-fe' "$BOOTSTRAP_SH"; then
+    fail "bootstrap.sh is missing swap or sibling repo setup"
+else
+    pass "bootstrap.sh configures swap, sibling repos, and env checks"
+fi
+
+# --- Test 20: nginx does not collide with backend port 8080 -----------
+echo "[20] nginx and backend do not bind the same host port"
+if grep -q '"127.0.0.1:80:80"' "$COMPOSE_FILE" && grep -q '"127.0.0.1:8080:8080"' "$COMPOSE_FILE"; then
+    pass "nginx binds 127.0.0.1:80 and backend binds 127.0.0.1:8080 (no port collision)"
+else
+    fail "unexpected host port bindings in docker-compose.yml (check nginx vs backend)"
+fi
+
 echo ""
 echo "=================================================="
 if [ "$FAIL" -eq 0 ]; then

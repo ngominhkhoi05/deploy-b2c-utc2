@@ -1,125 +1,289 @@
-name: Deploy to VPS (dev = main)
+name: Deploy to VPS (GHCR)
 
 on:
   repository_dispatch:
     types: [backend-deploy, frontend-deploy]
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Which images to build and push"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - backend
+          - frontend
+          - opensearch
+          - image-embedding
+          - none
+      skip_vps_deploy:
+        description: "Only build & push to GHCR (skip SSH deploy to VPS)"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
 
 concurrency:
   group: deploy-vps
   cancel-in-progress: false
 
+env:
+  GHCR_OWNER: ngominhkhoi05
+  SITE_DOMAIN: vibe-mart-utc2.canluaz.io.vn
+
 jobs:
-  deploy:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    outputs:
+      build_backend: ${{ steps.calc.outputs.build_backend }}
+      build_frontend: ${{ steps.calc.outputs.build_frontend }}
+      build_opensearch: ${{ steps.calc.outputs.build_opensearch }}
+      build_image_embedding: ${{ steps.calc.outputs.build_image_embedding }}
+      run_vps_deploy: ${{ steps.calc.outputs.run_vps_deploy }}
     steps:
-      - name: Deploy via SSH
+      - name: Checkout deploy repo (for diff on push)
+        if: github.event_name == 'push'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Determine build & deploy targets
+        id: calc
+        run: |
+          set -euo pipefail
+          BUILD_BE=false
+          BUILD_FE=false
+          BUILD_OS=false
+          BUILD_IE=false
+          RUN_VPS=true
+
+          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
+            if [ "${{ github.event.action }}" = "backend-deploy" ]; then
+              BUILD_BE=true
+            elif [ "${{ github.event.action }}" = "frontend-deploy" ]; then
+              BUILD_FE=true
+            fi
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TARGET="${{ inputs.target }}"
+            case "$TARGET" in
+              all)
+                BUILD_BE=true; BUILD_FE=true; BUILD_OS=true; BUILD_IE=true ;;
+              backend)
+                BUILD_BE=true ;;
+              frontend)
+                BUILD_FE=true ;;
+              opensearch)
+                BUILD_OS=true ;;
+              image-embedding)
+                BUILD_IE=true ;;
+              none)
+                ;;
+            esac
+            if [ "${{ inputs.skip_vps_deploy }}" = "true" ]; then
+              RUN_VPS=false
+            fi
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            BEFORE="${{ github.event.before }}"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              CHANGED=$(git diff-tree --no-commit-id --name-only -r HEAD)
+            else
+              CHANGED=$(git diff --name-only "$BEFORE" "${{ github.sha }}")
+            fi
+            echo "Changed files:"
+            echo "$CHANGED"
+            echo "$CHANGED" | grep -q '^docker/backend\.Dockerfile$' && BUILD_BE=true || true
+            echo "$CHANGED" | grep -q '^docker/frontend\.Dockerfile$' && BUILD_FE=true || true
+            echo "$CHANGED" | grep -q '^docker/opensearch/' && BUILD_OS=true || true
+            echo "$CHANGED" | grep -q '^docker/image-embedding/' && BUILD_IE=true || true
+          fi
+
+          echo "build_backend=$BUILD_BE" >> "$GITHUB_OUTPUT"
+          echo "build_frontend=$BUILD_FE" >> "$GITHUB_OUTPUT"
+          echo "build_opensearch=$BUILD_OS" >> "$GITHUB_OUTPUT"
+          echo "build_image_embedding=$BUILD_IE" >> "$GITHUB_OUTPUT"
+          echo "run_vps_deploy=$RUN_VPS" >> "$GITHUB_OUTPUT"
+
+          echo "Plan -> BE=$BUILD_BE FE=$BUILD_FE OS=$BUILD_OS IE=$BUILD_IE VPS=$RUN_VPS"
+
+  build-images:
+    needs: plan
+    if: >-
+      needs.plan.outputs.build_backend == 'true' ||
+      needs.plan.outputs.build_frontend == 'true' ||
+      needs.plan.outputs.build_opensearch == 'true' ||
+      needs.plan.outputs.build_image_embedding == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout deploy repo
+        uses: actions/checkout@v4
+        with:
+          path: deploy
+
+      - name: Checkout backend repo (dev)
+        if: needs.plan.outputs.build_backend == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ngominhkhoi05/flash-sale-b2c-UTC2
+          ref: dev
+          path: backend
+
+      - name: Checkout frontend repo (dev)
+        if: needs.plan.outputs.build_frontend == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ngominhkhoi05/flash-sale-b2c-fe
+          ref: dev
+          path: frontend
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push OpenSearch image
+        if: needs.plan.outputs.build_opensearch == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/docker/opensearch
+          file: deploy/docker/opensearch/Dockerfile
+          push: true
+          tags: ghcr.io/${{ env.GHCR_OWNER }}/flash-sale-b2c-opensearch:3-local
+          cache-from: type=gha,scope=opensearch
+          cache-to: type=gha,scope=opensearch,mode=max
+
+      - name: Build & push Image Embedding image
+        if: needs.plan.outputs.build_image_embedding == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/docker/image-embedding
+          file: deploy/docker/image-embedding/Dockerfile
+          push: true
+          tags: ghcr.io/${{ env.GHCR_OWNER }}/flash-sale-b2c-image-embedding:latest
+          cache-from: type=gha,scope=image-embedding
+          cache-to: type=gha,scope=image-embedding,mode=max
+
+      - name: Build & push Backend image
+        if: needs.plan.outputs.build_backend == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          file: deploy/docker/backend.Dockerfile
+          push: true
+          tags: ghcr.io/${{ env.GHCR_OWNER }}/flash-sale-b2c-backend:latest
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,scope=backend,mode=max
+
+      - name: Build & push Frontend image
+        if: needs.plan.outputs.build_frontend == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: frontend
+          file: deploy/docker/frontend.Dockerfile
+          push: true
+          build-args: |
+            NEXT_PUBLIC_API_URL=/api/v1
+            NEXT_PUBLIC_WS_URL=https://${{ env.SITE_DOMAIN }}/ws
+            NEXT_PUBLIC_USE_MOCK=false
+            NEXT_PUBLIC_SITE_URL=https://${{ env.SITE_DOMAIN }}
+            NEXT_PUBLIC_GOOGLE_REDIRECT_URI=https://${{ env.SITE_DOMAIN }}/auth/google/callback
+            NEXT_PUBLIC_DEFAULT_LOCALE=vi
+          tags: ghcr.io/${{ env.GHCR_OWNER }}/flash-sale-b2c-frontend:latest
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,scope=frontend,mode=max
+
+  deploy-vps:
+    needs: [plan, build-images]
+    if: always() && needs.plan.outputs.run_vps_deploy == 'true' && (needs.build-images.result == 'success' || needs.build-images.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Deploy via SSH (pull GHCR images only)
         uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
-          command_timeout: 25m
+          command_timeout: 12m
           script: |
             set -euo pipefail
 
-            echo "=== [1/8] Pull backend repo ==="
-            cd /opt/flash-sale/flash-sale-b2c-UTC2
-            git fetch origin dev
-            git reset --hard origin/dev
-            git log --oneline -1
+            BUILD_BE="${{ needs.plan.outputs.build_backend }}"
+            BUILD_FE="${{ needs.plan.outputs.build_frontend }}"
+            BUILD_OS="${{ needs.plan.outputs.build_opensearch }}"
+            BUILD_IE="${{ needs.plan.outputs.build_image_embedding }}"
 
-            echo "=== [2/8] Pull frontend repo ==="
-            cd /opt/flash-sale/flash-sale-b2c-fe
-            git fetch origin dev
-            git reset --hard origin/dev
-            git log --oneline -1
-
-            echo "=== [3/8] Pull deploy repo (compose + nginx + scripts) ==="
+            echo "=== [1/6] Pull deploy repo (main) ==="
             cd /opt/flash-sale/deploy-b2c-utc2
             git fetch origin main
             git reset --hard origin/main
             git log --oneline -1
 
-            echo "=== [4/8] Build backend image ==="
-            cd /opt/flash-sale/flash-sale-b2c-UTC2
-            docker build \
-              -t flash-sale-b2c-backend:latest \
-              -f /opt/flash-sale/deploy-b2c-utc2/docker/backend.Dockerfile \
-              .
+            if [ -d /opt/flash-sale/flash-sale-b2c-UTC2/.git ]; then
+              echo "=== Sync backend git checkout (dev) ==="
+              cd /opt/flash-sale/flash-sale-b2c-UTC2
+              git fetch origin dev
+              git reset --hard origin/dev
+            fi
 
-            echo "=== [5/8] Build frontend image ==="
-            docker build \
-              -t flash-sale-b2c-frontend:latest \
-              --build-arg NEXT_PUBLIC_API_URL=https://vibe-mart-utc2.canluaz.io.vn \
-              --build-arg NEXT_PUBLIC_WS_URL=https://vibe-mart-utc2.canluaz.io.vn/ws \
-              --build-arg NEXT_PUBLIC_USE_MOCK=false \
-              --build-arg NEXT_PUBLIC_SITE_URL=https://vibe-mart-utc2.canluaz.io.vn \
-              --build-arg NEXT_PUBLIC_DEFAULT_LOCALE=vi \
-              -f /opt/flash-sale/deploy-b2c-utc2/docker/frontend.Dockerfile \
-              /opt/flash-sale/flash-sale-b2c-fe/
+            if [ -d /opt/flash-sale/flash-sale-b2c-fe/.git ]; then
+              echo "=== Sync frontend git checkout (dev) ==="
+              cd /opt/flash-sale/flash-sale-b2c-fe
+              git fetch origin dev
+              git reset --hard origin/dev
+            fi
 
-            echo "=== [6/8] Build OpenSearch image (full-text search engine) ==="
-            # Service `opensearch` trong docker-compose.yml dùng `build:` (không
-            # phải image có sẵn trên registry) + Dockerfile riêng cài plugin
-            # `analysis-icu` (bắt buộc cho analyzer `vi_folding` bỏ dấu tiếng Việt).
-            # Thiếu bước này -> container không có image local -> không start được.
             cd /opt/flash-sale/deploy-b2c-utc2
-            docker compose build opensearch image-embedding
 
-            echo "=== [6b/8] Export OpenSearch CA + build backend truststore ==="
-            # ⚠️ BẮT BUỘC, không được bỏ qua:
-            #   Cert của OpenSearch được bake vào image lúc build (SAN =
-            #   DNS:opensearch). Backend phải tin đúng CA đó, nếu không
-            #   handshake fail với "PKIX path building failed" -> search toàn
-            #   văn im lặng rơi về LIKE trong DB (sai dấu, không xếp hạng).
-            #
-            #   CA được export TỪ IMAGE (không copy riêng trong repo) nên CA mà
-            #   backend tin và CA đã ký cert không bao giờ lệch nhau.
-            #
-            #   Truststore gồm CA của JDK + CA search: -Djavax.net.ssl.trustStore
-            #   THAY THẾ toàn bộ CA mặc định của JVM, nếu thiếu CA public thì
-            #   Supabase / Cloudinary / ZaloPay / Google OAuth đều fail.
-            #
-            #   Build truststore TRƯỚC khi start backend: compose mount file
-            #   này vào container, thiếu file -> Docker tạo directory -> JVM
-            #   fail boot với "Invalid keystore format".
-            ./scripts/export-opensearch-ca.sh
-            ./scripts/build-truststore.sh
+            echo "=== [2/6] Pull updated images from GHCR ==="
+            SERVICES_TO_PULL=()
+            [ "$BUILD_OS" = "true" ] && SERVICES_TO_PULL+=(opensearch)
+            [ "$BUILD_IE" = "true" ] && SERVICES_TO_PULL+=(image-embedding)
+            [ "$BUILD_BE" = "true" ] && SERVICES_TO_PULL+=(backend)
+            [ "$BUILD_FE" = "true" ] && SERVICES_TO_PULL+=(frontend)
 
-            echo "=== [7/8] Start OpenSearch + wait until healthy ==="
-            # ⚠️ THỨ TỰ QUAN TRỌNG:
-            #   `docker compose up -d --no-deps backend frontend` KHÔNG start
-            #   opensearch (đó là định nghĩa của --no-deps) -> backend boot với
-            #   search engine chưa có -> SearchIndexBootstrap chạy ở
-            #   ApplicationReadyEvent, tạo index FAIL -> phải restart backend mới
-            #   tạo được index. Tìm kiếm toàn văn im lặng rơi về LIKE trong DB
-            #   (sai chính tả, không xếp hạng relevance).
-            #
-            #   `--wait` chặn cho tới khi healthcheck của opensearch trả
-            #   green/yellow (đã verify: exit code 1 nếu unhealthy).
-            #   `--wait-timeout` chặn CI treo vô hạn khi OS không lên được.
-            docker compose up -d --wait --wait-timeout 180 opensearch
+            if [ "${#SERVICES_TO_PULL[@]}" -gt 0 ]; then
+              docker compose pull "${SERVICES_TO_PULL[@]}"
+            else
+              docker compose pull
+            fi
 
-            echo "=== [7b/8] Recreate backend + frontend containers ==="
-            cd /opt/flash-sale/deploy-b2c-utc2
-            # Giữ --no-deps ở đây: nginx dùng image `nginx:1.27-alpine` từ
-            # registry (không phải image local) nên không cần build, và không
-            # muốn Compose recreate nó trước khi reload config (xem bước 7c).
-            docker compose up -d --no-deps image-embedding backend frontend
+            echo "=== [3/6] Ensure OpenSearch CA + backend truststore ==="
+            if [ "$BUILD_OS" = "true" ] || [ ! -f ./secrets/opensearch/truststore.p12 ]; then
+              ./scripts/export-opensearch-ca.sh
+              ./scripts/build-truststore.sh
+            fi
 
-            echo "=== [7c/8] Restart nginx to reload config (nginx/default.conf) ==="
-            # nginx/default.conf is bind-mounted from host. After `git pull`,
-            # the new file is on disk but the running nginx container still
-            # uses the old config in memory. `docker compose pull` does not
-            # recreate nginx (it uses upstream image nginx:1.27-alpine, not
-            # a local build), so we must restart it explicitly.
+            echo "=== [4/6] Ensure Redis & OpenSearch are healthy before backend ==="
+            docker compose up -d --wait --wait-timeout 180 redis opensearch
+
+            echo "=== [5/6] Recreate updated application services ==="
+            if [ "$BUILD_IE" = "true" ]; then
+              docker compose up -d --no-deps image-embedding
+            fi
+            if [ "$BUILD_BE" = "true" ] || [ "$BUILD_OS" = "true" ]; then
+              docker compose up -d --no-deps backend
+            fi
+            if [ "$BUILD_FE" = "true" ]; then
+              docker compose up -d --no-deps frontend
+            fi
+            if [ "$BUILD_BE" = "false" ] && [ "$BUILD_FE" = "false" ] && [ "$BUILD_OS" = "false" ] && [ "$BUILD_IE" = "false" ]; then
+              docker compose up -d
+            fi
+
             docker compose restart nginx
 
-            echo "=== [8/8] Health check ==="
+            echo "=== [6/6] Prune unused Docker images & run health check ==="
+            docker image prune -f
             ./scripts/check-health.sh
-
-            echo "=== DONE ==="
             docker compose ps
